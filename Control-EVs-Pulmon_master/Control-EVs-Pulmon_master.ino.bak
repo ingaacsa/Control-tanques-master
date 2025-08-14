@@ -1,0 +1,102 @@
+#include <ESP8266WiFi.h>
+#include <WiFiClientSecure.h>
+#include <ESP8266WiFiMulti.h>
+#include <espnow.h>
+#include <UniversalTelegramBot.h>
+#include <ArduinoJson.h>
+
+// WiFi
+const char* ssid = "AACSA 2.4";
+const char* password = "AGRO123456";
+
+// Telegram
+#define BOT_TOKEN "8372985013:AAGTuJ3XM4vGPmIPVjhbhgSS-na3fxeYu4I"
+#define CHAT_ID "7016939249"
+WiFiClientSecure secured_client;
+UniversalTelegramBot bot(BOT_TOKEN, secured_client);
+unsigned long lastCheck = 0;
+
+// ESP-NOW
+uint8_t macEsclavo[] = {0xF4, 0xCF, 0xA2, 0x42, 0xCC, 0x7F};
+bool esperandoPeso = false;
+
+// Relé: D3-D6 (GPIO0, 2, 14, 12)
+const uint8_t relePins[4] = {0, 2, 14, 12};
+
+// Ultimo peso recibido
+String ultimoPeso = "0.0 kg";
+
+// ---------- FUNCIONES ----------
+
+void recibirDatos(uint8_t *mac, uint8_t *datos, uint8_t len) {
+  if (len >= 6 && memcmp(mac, macEsclavo, 6) == 0) {
+    datos[len] = '\0';
+    ultimoPeso = String((char*)datos);
+    esperandoPeso = false;
+  }
+}
+
+void enviarSolicitudPeso() {
+  const char* comando = "/peso";
+  esp_now_send(macEsclavo, (uint8_t*)comando, strlen(comando));
+  esperandoPeso = true;
+}
+
+void manejarMensajesTelegram() {
+  int nuevosMensajes = bot.getUpdates(bot.last_message_received + 1);
+  while (nuevosMensajes) {
+    for (int i = 0; i < nuevosMensajes; i++) {
+      String texto = bot.messages[i].text;
+      String chat_id = bot.messages[i].chat_id;
+
+      if (texto == "/start") {
+        bot.sendMessage(chat_id, "Bot activo. Usa /peso tq1 para obtener el peso.", "");
+      } else if (texto == "/peso tq1") {
+        bot.sendMessage(chat_id, "Solicitando peso del tanque 1...", "");
+        enviarSolicitudPeso();
+      } else {
+        bot.sendMessage(chat_id, "Comando no reconocido.", "");
+      }
+    }
+    nuevosMensajes = bot.getUpdates(bot.last_message_received + 1);
+  }
+}
+
+// ---------- SETUP Y LOOP ----------
+
+void setup() {
+  Serial.begin(115200);
+  for (uint8_t i = 0; i < 4; i++) pinMode(relePins[i], OUTPUT);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Conectando a WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println(" conectado!");
+
+  secured_client.setInsecure();  // No validamos certificado SSL
+
+  // ESP-NOW
+  if (esp_now_init() != 0) {
+    Serial.println("Error iniciando ESP-NOW");
+    return;
+  }
+  esp_now_set_self_role(ESP_NOW_ROLE_CONTROLLER);
+  esp_now_register_recv_cb(recibirDatos);
+  esp_now_add_peer(macEsclavo, ESP_NOW_ROLE_SLAVE, 1, NULL, 0);
+}
+
+void loop() {
+  if (millis() - lastCheck > 3000) {
+    manejarMensajesTelegram();
+    lastCheck = millis();
+  }
+
+  if (!esperandoPeso && ultimoPeso != "") {
+    bot.sendMessage(CHAT_ID, "Peso actual: " + ultimoPeso, "");
+    ultimoPeso = ""; // Limpiar luego de enviar
+  }
+}

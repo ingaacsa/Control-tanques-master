@@ -1,0 +1,487 @@
+#include <ESP8266WiFi.h>
+#include <EEPROM.h>
+#include <espnow.h>
+#include <UniversalTelegramBot.h>
+#include <ArduinoJson.h>
+#include <WiFiClientSecure.h>
+#include "config.h"
+
+// ===== CONFIG TELEGRAM =====
+#define BOT_TOKEN "8372985013:AAGTuJ3XM4vGPmIPVjhbhgSS-na3fxeYu4I"
+#define CHAT_ID   "7016939249"
+
+// ==== Comandos ESP-NOW ====
+enum EspNowCmdType : uint8_t {
+  CMD_NONE = 0,
+  CMD_TARA = 1,
+  CMD_CALIB = 2,
+  CMD_OTA = 3
+};
+
+struct EspNowCmd {
+  EspNowCmdType cmd;
+  float param;
+};
+
+// Variables para gestión de canal (añadir con otras variables globales)
+int canalActual = CANAL_RESPALDO;
+bool usandoRouter = false;
+unsigned long ultimoIntentoConexion = 0;
+const unsigned long INTERVALO_RECONEXION = 30000; // 30 segundos
+
+
+// ==== Configuración de tanques y relés ====
+#define MAX_TANQUES 4
+const uint8_t relePins[MAX_TANQUES] = {D5, D6, D7, D8}; // Modifica según tus pines reales
+
+struct TanqueConfig {
+  uint8_t mac[6];
+  float longitud;     // mm
+  float diametro;     // mm
+  float pesoEspecifico; // g/cm3
+  float pesoActual;   // g (recibido por ESP-NOW)
+  float pesoTotal;
+  float nivelPct;     // % calculado
+  uint8_t relePin;    // pin de relé
+  uint8_t estadoRele; // 0=off, 1=on
+  float evOnPct;      // % para activar relé
+  float evOffPct;     // % para desactivar relé
+  unsigned long lastUpdate; // millis del último dato recibido
+};
+TanqueConfig tanques[MAX_TANQUES];
+
+const float DENSIDAD_ACEITE_DEFAULT = 0.92; // g/cm3
+const float LONGITUD_DEFAULT = 450;         // mm
+const float DIAMETRO_DEFAULT = 40.2;        // mm
+const float EVON_DEFAULT = 15;
+const float EVOFF_DEFAULT = 55;
+const unsigned long MAX_TANQUE_TIMEOUT = 15000; // ms
+
+// =============== TELEGRAM BOT ===============
+WiFiClientSecure client;
+UniversalTelegramBot bot(BOT_TOKEN, client);
+unsigned long bot_lasttime = 0;
+const unsigned long BOT_INTERVAL = 2000;
+
+// =============== ESP-NOW ===================
+void onEspNowRecv(uint8_t *mac, uint8_t *data, uint8_t len);
+
+// ============== EEPROM =====================
+void cargarConfig();
+void guardarConfig();
+
+// ============ UTILS =============
+String macToString(const uint8_t* mac);
+int findTanqueByNombre(const String& nombre);
+void enviarComandoEspNow(uint8_t tanqueIdx, uint8_t cmd, float param);
+
+// ============ SETUP =============
+void setupTanques();
+void setupReles();
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\nIniciando Master...");
+  
+  // Configuración inicial del WDT
+  ESP.wdtEnable(3000); // Timeout de 3 segundos
+  
+  // Escaneo inicial de redes (más rápido)
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(100);
+  yield();
+  
+  int n = WiFi.scanNetworks();
+  Serial.printf("Redes encontradas: %d\n", n);
+  for (int i = 0; i < n && i < 5; i++) { // Limitar a 5 redes para no demorar
+    Serial.printf("%s (Canal %d, RSSI %d)\n", 
+                 WiFi.SSID(i).c_str(), 
+                 WiFi.channel(i), 
+                 WiFi.RSSI(i));
+    yield();
+  }
+  
+  // Configuración del canal
+  actualizarCanalWiFi();
+  yield();
+
+  // Resto de la configuración inicial...
+  client.setInsecure();
+  setupTanques();
+  setupReles();
+  cargarConfig();
+  
+  Serial.print("MAC: ");
+  Serial.println(WiFi.macAddress());
+  Serial.print("Canal actual: ");
+  Serial.println(canalActual);
+  yield();
+
+  // Inicialización ESP-NOW con manejo de errores
+  if (esp_now_init() != 0) {
+    Serial.println("Error ESP-NOW, reiniciando...");
+    delay(1000);
+    ESP.restart();
+  }
+  
+  esp_now_set_self_role(ESP_NOW_ROLE_CONTROLLER);
+  yield();
+
+  // Configurar peers
+  for (int i = 0; i < MAX_TANQUES; i++) {
+    if (tanques[i].mac[0] != 0) {
+      esp_now_add_peer(tanques[i].mac, ESP_NOW_ROLE_SLAVE, canalActual, NULL, 0);
+      yield();
+    }
+  }
+
+  esp_now_register_recv_cb(onEspNowRecv);
+  yield();
+
+  // Mensaje inicial más informativo
+  String mensaje = "Master iniciado\nCanal: " + String(canalActual);
+  mensaje += "\nMAC: " + WiFi.macAddress();
+  bot.sendMessage(CHAT_ID, mensaje, "");
+}
+
+void loop() {
+  ESP.wdtFeed(); // Alimentar el WDT
+  
+  // Reconexión periódica (con timeout controlado)
+  static unsigned long ultimoCheckCanal = 0;
+  if (millis() - ultimoCheckCanal > INTERVALO_RECONEXION) {
+    actualizarCanalWiFi();
+    ultimoCheckCanal = millis();
+    yield();
+  }
+
+  // Telegram polling (con yield)
+  if (millis() - bot_lasttime > BOT_INTERVAL) {
+    int numNewMessages = bot.getUpdates(bot.last_message_received + 1);
+    while(numNewMessages) {
+      handleTelegramMessages(numNewMessages);
+      numNewMessages = bot.getUpdates(bot.last_message_received + 1);
+      yield();
+    }
+    bot_lasttime = millis();
+  }
+
+  // Control de relés con yield
+  for (int i = 0; i < MAX_TANQUES; i++) {
+    if (tanques[i].mac[0] != 0) {
+      actualizarNivelTanque(i);
+      controlarRele(i);
+      yield();
+    }
+  }
+}
+
+// =========== TELEGRAM HANDLER ===========
+void handleTelegramMessages(int numNewMessages) {
+  for (int i = 0; i < numNewMessages; i++) {
+    String text = bot.messages[i].text;
+    String from = bot.messages[i].from_id;
+    text.trim();
+
+    // Comandos por tanque: ejemplo /tara tqp1, /cal 970 tqp1, /ota tqp1
+    if (text.startsWith("/tara ")) {
+      String nombre = text.substring(6); nombre.trim();
+      int idx = findTanqueByNombre(nombre);
+      if (idx >= 0) {
+        enviarComandoEspNow(idx, CMD_TARA, 0);
+        bot.sendMessage(CHAT_ID, "Tara enviada al esclavo " + nombre, "");
+      }
+    } else if (text.startsWith("/cal ")) {
+      int space1 = text.indexOf(' ', 5);
+      if (space1 > 0) {
+        float valor = text.substring(5, space1).toFloat();
+        String nombre = text.substring(space1 + 1); nombre.trim();
+        int idx = findTanqueByNombre(nombre);
+        if (idx >= 0) {
+          enviarComandoEspNow(idx, CMD_CALIB, valor);
+          bot.sendMessage(CHAT_ID, "Calibración enviada al esclavo " + nombre + " con valor " + String(valor), "");
+        }
+      }
+    } else if (text.startsWith("/ota ")) {
+      String nombre = text.substring(5); nombre.trim();
+      int idx = findTanqueByNombre(nombre);
+      if (idx >= 0) {
+        enviarComandoEspNow(idx, CMD_OTA, 0);
+        bot.sendMessage(CHAT_ID, "Comando OTA enviado al esclavo " + nombre, "");
+      }
+    } else if (text.startsWith("/mac ")) { // /mac tqp1 AA:BB:CC:DD:EE:FF
+      int sp1 = text.indexOf(' ', 5);
+      if (sp1 > 0) {
+        String nombre = text.substring(5, sp1);
+        String macstr = text.substring(sp1 + 1); macstr.trim();
+        int idx = findTanqueByNombre(nombre);
+        if (idx >= 0 && sscanf(macstr.c_str(), "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+          &tanques[idx].mac[0], &tanques[idx].mac[1], &tanques[idx].mac[2],
+          &tanques[idx].mac[3], &tanques[idx].mac[4], &tanques[idx].mac[5]) == 6) {
+          guardarConfig();
+          bot.sendMessage(CHAT_ID, "MAC configurada para " + nombre + ": " + macstr, "");
+        }
+      }
+    } else if (text.startsWith("/long ")) { // /long tqp1 450
+      int sp1 = text.indexOf(' ', 6);
+      if (sp1 > 0) {
+        String nombre = text.substring(6, sp1);
+        float val = text.substring(sp1 + 1).toFloat();
+        int idx = findTanqueByNombre(nombre);
+        if (idx >= 0) {
+          tanques[idx].longitud = val;
+          guardarConfig();
+          bot.sendMessage(CHAT_ID, "Longitud flotante configurada para " + nombre + ": " + String(val) + " mm", "");
+        }
+      }
+    } else if (text.startsWith("/diam ")) { // /diam tqp1 402
+      int sp1 = text.indexOf(' ', 6);
+      if (sp1 > 0) {
+        String nombre = text.substring(6, sp1);
+        float val = text.substring(sp1 + 1).toFloat() / 10.0;
+        int idx = findTanqueByNombre(nombre);
+        if (idx >= 0) {
+          tanques[idx].diametro = val;
+          guardarConfig();
+          bot.sendMessage(CHAT_ID, "Diámetro flotante configurado para " + nombre + ": " + String(val,1) + " mm", "");
+        }
+      }
+    } else if (text.startsWith("/evOn ")) { // /evOn tqp1 15
+      int sp1 = text.indexOf(' ', 6);
+      if (sp1 > 0) {
+        String nombre = text.substring(6, sp1);
+        float val = text.substring(sp1 + 1).toFloat();
+        int idx = findTanqueByNombre(nombre);
+        if (idx >= 0) {
+          tanques[idx].evOnPct = val;
+          guardarConfig();
+          bot.sendMessage(CHAT_ID, "Setpoint ON para " + nombre + ": " + String(val) + "%", "");
+        }
+      }
+    } else if (text.startsWith("/evOff ")) { // /evOff tqp1 55
+      int sp1 = text.indexOf(' ', 7);
+      if (sp1 > 0) {
+        String nombre = text.substring(7, sp1);
+        float val = text.substring(sp1 + 1).toFloat();
+        int idx = findTanqueByNombre(nombre);
+        if (idx >= 0) {
+          tanques[idx].evOffPct = val;
+          guardarConfig();
+          bot.sendMessage(CHAT_ID, "Setpoint OFF para " + nombre + ": " + String(val) + "%", "");
+        }
+      }
+    } else if (text.startsWith("/nivel ")) { // /nivel tqp1
+      String nombre = text.substring(7); nombre.trim();
+      int idx = findTanqueByNombre(nombre);
+      if (idx >= 0) {
+        actualizarNivelTanque(idx);
+        if (tanques[idx].mac[0] != 0 && (millis() - tanques[idx].lastUpdate) < MAX_TANQUE_TIMEOUT) {
+          bot.sendMessage(CHAT_ID, "Nivel de " + nombre + ": " + String(tanques[idx].nivelPct,1) + "%", "");
+        } else {
+          bot.sendMessage(CHAT_ID, "Tanque " + nombre + " no activo. Último valor: " + String(tanques[idx].nivelPct,1) + "%", "");
+        }
+      }
+    } else if (text.startsWith("/peso ")) { // /peso tqp1
+      String nombre = text.substring(6); nombre.trim();
+      int idx = findTanqueByNombre(nombre);
+      if (idx >= 0) {
+        if (tanques[idx].mac[0] != 0 && (millis() - tanques[idx].lastUpdate) < MAX_TANQUE_TIMEOUT) {
+          bot.sendMessage(CHAT_ID, "Peso de " + nombre + ": " + String(tanques[idx].pesoActual,1) + " g", "");
+        } else {
+          bot.sendMessage(CHAT_ID, "Tanque " + nombre + " no activo. Último valor: " + String(tanques[idx].pesoActual,1) + " g", "");
+        }
+      }
+    } else if (text.startsWith("/pesa ")) { // /pesa tqp1 970
+  int sp1 = text.indexOf(' ', 6);
+  if (sp1 > 0) {
+    String nombre = text.substring(6, sp1);
+    float val = text.substring(sp1 + 1).toFloat();
+    int idx = findTanqueByNombre(nombre);
+    if (idx >= 0) {
+      tanques[idx].pesoTotal = val;
+      guardarConfig();
+      bot.sendMessage(CHAT_ID, "Peso total configurado para " + nombre + ": " + String(val,1) + " g", "");
+    }
+  }
+}
+  }
+}
+
+// =========== ESP-NOW HANDLER ===========
+void onEspNowRecv(uint8_t *mac, uint8_t *data, uint8_t len) {
+  if (len != sizeof(float)) return;
+  float peso;
+  memcpy(&peso, data, sizeof(float));
+  for (int i = 0; i < MAX_TANQUES; i++) {
+    if (memcmp(mac, tanques[i].mac, 6) == 0) {
+      tanques[i].pesoActual = peso;
+      tanques[i].lastUpdate = millis();
+      actualizarNivelTanque(i);
+      return;
+    }
+  }
+}
+
+// =========== NIVEL Y CONTROL RELE ===========
+void actualizarNivelTanque(uint8_t idx) {
+  // Volumen de la pesa (cilindro) en cm3
+  float volTotal = 3.1416 * pow(tanques[idx].diametro / 2.0 / 10.0, 2) * tanques[idx].longitud; // cm3
+
+  // Empuje máximo (pesa totalmente sumergida)
+  float empujeMax = volTotal * tanques[idx].pesoEspecifico; // g
+
+  // Peso sumergido = pesoTotal - empujeMax
+  float pesoTotal = tanques[idx].pesoTotal; // g (configurado por /pesa)
+  float pesoSumergido = pesoTotal - empujeMax;
+
+  // Peso actual: recibido por ESP-NOW
+  float pct = 100.0 * (tanques[idx].pesoActual - pesoSumergido) / (pesoTotal - pesoSumergido);
+
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  tanques[idx].nivelPct = pct;
+}
+
+void controlarRele(uint8_t idx) {
+  if (tanques[idx].nivelPct <= tanques[idx].evOnPct && tanques[idx].estadoRele == 0) {
+    digitalWrite(relePins[idx], HIGH); // ON
+    tanques[idx].estadoRele = 1;
+    bot.sendMessage(CHAT_ID, "Relé de " + String(idx+1) + " activado (" + String(tanques[idx].nivelPct,1) + "%)", "");
+  }
+  if (tanques[idx].nivelPct >= tanques[idx].evOffPct && tanques[idx].estadoRele == 1) {
+    digitalWrite(relePins[idx], LOW); // OFF
+    tanques[idx].estadoRele = 0;
+    bot.sendMessage(CHAT_ID, "Relé de " + String(idx+1) + " desactivado (" + String(tanques[idx].nivelPct,1) + "%)", "");
+  }
+}
+
+// =========== CONFIGURACION EEPROM ===========
+void setupTanques() {
+  for (int i = 0; i < MAX_TANQUES; i++) {
+    memset(tanques[i].mac, 0, 6);
+    tanques[i].longitud = LONGITUD_DEFAULT;
+    tanques[i].diametro = DIAMETRO_DEFAULT;
+    tanques[i].pesoEspecifico = DENSIDAD_ACEITE_DEFAULT;
+    tanques[i].pesoActual = 0;
+    tanques[i].pesoTotal = 970; //
+    tanques[i].nivelPct = 0;
+    tanques[i].relePin = relePins[i];
+    tanques[i].estadoRele = 0;
+    tanques[i].evOnPct = EVON_DEFAULT;
+    tanques[i].evOffPct = EVOFF_DEFAULT;
+    tanques[i].lastUpdate = 0;
+  }
+}
+
+void setupReles() {
+  for (int i = 0; i < MAX_TANQUES; i++) {
+    pinMode(relePins[i], OUTPUT);
+    digitalWrite(relePins[i], LOW);
+  }
+}
+
+void cargarConfig() {
+  EEPROM.get(0, tanques);
+}
+
+void guardarConfig() {
+  EEPROM.put(0, tanques);
+  EEPROM.commit();
+}
+
+int findTanqueByNombre(const String& nombre) {
+  if (nombre == "tqp1") return 0;
+  if (nombre == "tqp2") return 1;
+  if (nombre == "tqp3") return 2;
+  if (nombre == "tqp4") return 3;
+  return -1;
+}
+
+// =========== COMANDO ESP-NOW ===========
+void enviarComandoEspNow(uint8_t tanqueIdx, uint8_t cmd, float param) {
+  EspNowCmd c;
+  c.cmd = (EspNowCmdType)cmd;
+  c.param = param;
+  esp_now_send(tanques[tanqueIdx].mac, (uint8_t*)&c, sizeof(EspNowCmd));
+}
+
+String macToString(const uint8_t* mac) {
+  char buf[18];
+  snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return String(buf);
+}
+
+// ========== FUNCIONES WIFI Y CANAL ==========
+
+bool conectarWiFi() {
+  Serial.println("Intentando conectar al WiFi...");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  
+  int intentos = 0;
+  while (WiFi.status() != WL_CONNECTED && intentos < MAX_INTENTOS_CONEXION) {
+    delay(500);
+    Serial.print(".");
+    intentos++;
+    yield(); // Importante para evitar WDT reset
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi conectado!");
+    Serial.print("Canal WiFi: ");
+    Serial.println(WiFi.channel());
+    return true;
+  }
+  
+  Serial.println("\nFallo conexión WiFi");
+  WiFi.disconnect();
+  return false;
+}
+
+void actualizarCanalWiFi() {
+  if (conectarWiFi()) {
+    int canalRouter = WiFi.channel();
+    cambiarCanal(canalRouter);
+    Serial.printf("Sincronizado con router. Canal: %d\n", canalRouter);
+  } else {
+    if (canalActual != CANAL_RESPALDO) {
+      Serial.println("Usando canal de respaldo (1)");
+      cambiarCanal(CANAL_RESPALDO);
+    }
+  }
+  WiFi.disconnect();
+}
+
+void cambiarCanal(int nuevoCanal) {
+  if (canalActual == nuevoCanal) return;
+
+  Serial.printf("Configurando canal %d...\n", nuevoCanal);
+  
+  // Método preferido
+  wifi_promiscuous_enable(1);
+  wifi_set_channel(nuevoCanal);
+  wifi_promiscuous_enable(0);
+  
+  // Método alternativo
+  WiFi.begin("", "", nuevoCanal);
+  delay(100);
+  
+  // Verificación
+  int canalVerificado = wifi_get_channel();
+  if (canalVerificado != nuevoCanal) {
+    Serial.printf("Error: Canal configurado %d pero se reporta %d\n", nuevoCanal, canalVerificado);
+  } else {
+    Serial.println("Canal establecido correctamente");
+    canalActual = nuevoCanal;
+    
+    // Reconfigurar todos los peers con el nuevo canal
+    for (int i = 0; i < MAX_TANQUES; i++) {
+      if (tanques[i].mac[0] != 0) {
+        esp_now_del_peer(tanques[i].mac);
+        esp_now_add_peer(tanques[i].mac, ESP_NOW_ROLE_SLAVE, canalActual, NULL, 0);
+      }
+    }
+  }
+}
